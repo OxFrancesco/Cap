@@ -24,12 +24,35 @@ use std::{
 const MIN_CHUNK_SECS: u32 = 4;
 const MAX_CHUNKS: usize = 4;
 const CORES_PER_CHUNK: usize = 4;
+const MAX_IN_MEMORY_SPOOL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Frames a later chunk renders and discards before its first frame, so
 /// state carried from frame to frame (the camera blur's mask smoothing)
 /// matches a standard export's at the seam.
 pub(crate) fn preroll_frames(fps: u32, start: u32) -> u32 {
     (fps / 2).max(16).min(start)
+}
+
+fn has_camera_video(studio_meta: &StudioRecordingMeta) -> bool {
+    match studio_meta {
+        StudioRecordingMeta::SingleSegment { segment } => segment.camera.is_some(),
+        StudioRecordingMeta::MultipleSegments { inner } => inner
+            .segments
+            .iter()
+            .any(|segment| segment.camera.is_some()),
+    }
+}
+
+pub(crate) fn preroll_frames_for_project(
+    project: &ProjectConfiguration,
+    studio_meta: &StudioRecordingMeta,
+    fps: u32,
+    start: u32,
+) -> u32 {
+    if !project.camera.background_blur.is_active() || !has_camera_video(studio_meta) {
+        return 0;
+    }
+    preroll_frames(fps, start)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -285,59 +308,173 @@ fn fill_input(
     }
 }
 
-/// Packets of one chunk, written as they are encoded and read back once the
-/// output reaches the chunk. Timestamps are frames from the chunk's start.
+struct SpooledPacketMeta {
+    pts: i64,
+    dts: i64,
+    duration: i64,
+    is_key: bool,
+    offset: usize,
+    len: usize,
+}
+
+enum SpoolStorage {
+    Memory {
+        packets: Vec<SpooledPacketMeta>,
+        payload: Vec<u8>,
+    },
+    File {
+        path: tempfile::TempPath,
+        writer: BufWriter<std::fs::File>,
+    },
+}
+
+enum SpooledChunkStorage {
+    Memory {
+        packets: Vec<SpooledPacketMeta>,
+        payload: Vec<u8>,
+    },
+    File(tempfile::TempPath),
+}
+
+/// Packets of one chunk, buffered in memory up to `memory_limit` bytes and
+/// spilled to a temporary file only if a chunk exceeds that cap. Timestamps
+/// are frames from the chunk's start.
 struct Spool {
-    path: tempfile::TempPath,
-    writer: BufWriter<std::fs::File>,
+    storage: SpoolStorage,
+    memory_limit: usize,
     time_base: ffmpeg::Rational,
     first_packet: Option<Vec<u8>>,
     error: Option<std::io::Error>,
 }
 
 struct SpooledChunk {
-    path: tempfile::TempPath,
+    storage: SpooledChunkStorage,
     first_packet: Option<Vec<u8>>,
 }
 
+fn write_spool_record(
+    writer: &mut BufWriter<std::fs::File>,
+    pts: i64,
+    dts: i64,
+    duration: i64,
+    is_key: bool,
+    data: &[u8],
+) -> std::io::Result<()> {
+    let mut header = [0u8; 29];
+    header[0..8].copy_from_slice(&pts.to_le_bytes());
+    header[8..16].copy_from_slice(&dts.to_le_bytes());
+    header[16..24].copy_from_slice(&duration.to_le_bytes());
+    header[24] = u8::from(is_key);
+    header[25..29].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    writer.write_all(&header)?;
+    writer.write_all(data)
+}
+
 impl Spool {
-    fn new(time_base: ffmpeg::Rational) -> std::io::Result<Self> {
+    fn new(time_base: ffmpeg::Rational) -> Self {
+        Self::with_memory_limit(time_base, MAX_IN_MEMORY_SPOOL_BYTES)
+    }
+
+    fn with_memory_limit(time_base: ffmpeg::Rational, memory_limit: usize) -> Self {
+        Self {
+            storage: SpoolStorage::Memory {
+                packets: Vec::new(),
+                payload: Vec::new(),
+            },
+            memory_limit,
+            time_base,
+            first_packet: None,
+            error: None,
+        }
+    }
+
+    fn spill_to_file(&mut self) -> std::io::Result<()> {
         let (file, path) = tempfile::Builder::new()
             .prefix("cap-turbo-")
             .suffix(".packets")
             .tempfile()?
             .into_parts();
-        Ok(Self {
-            path,
-            writer: BufWriter::with_capacity(1 << 20, file),
-            time_base,
-            first_packet: None,
-            error: None,
-        })
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        if let SpoolStorage::Memory { packets, payload } = &mut self.storage {
+            for meta in packets.iter() {
+                write_spool_record(
+                    &mut writer,
+                    meta.pts,
+                    meta.dts,
+                    meta.duration,
+                    meta.is_key,
+                    &payload[meta.offset..meta.offset + meta.len],
+                )?;
+            }
+            packets.clear();
+            payload.clear();
+        }
+        self.storage = SpoolStorage::File { path, writer };
+        Ok(())
+    }
+
+    fn write_raw(
+        &mut self,
+        pts: i64,
+        dts: i64,
+        duration: i64,
+        is_key: bool,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        if self.first_packet.is_none() {
+            self.first_packet = Some(data.to_vec());
+        }
+        if let SpoolStorage::Memory { payload, .. } = &self.storage
+            && payload.len().saturating_add(data.len()) > self.memory_limit
+        {
+            self.spill_to_file()?;
+        }
+        match &mut self.storage {
+            SpoolStorage::Memory { packets, payload } => {
+                let offset = payload.len();
+                payload.extend_from_slice(data);
+                packets.push(SpooledPacketMeta {
+                    pts,
+                    dts,
+                    duration,
+                    is_key,
+                    offset,
+                    len: data.len(),
+                });
+                Ok(())
+            }
+            SpoolStorage::File { writer, .. } => {
+                write_spool_record(writer, pts, dts, duration, is_key, data)
+            }
+        }
     }
 
     fn write(&mut self, packet: &ffmpeg::Packet) -> std::io::Result<()> {
         let data = packet.data().unwrap_or_default();
-        if self.first_packet.is_none() {
-            self.first_packet = Some(data.to_vec());
-        }
-        let mut header = [0u8; 29];
-        header[0..8].copy_from_slice(&packet.pts().unwrap_or(0).to_le_bytes());
-        header[8..16].copy_from_slice(&packet.dts().unwrap_or(0).to_le_bytes());
-        header[16..24].copy_from_slice(&packet.duration().to_le_bytes());
-        header[24] = u8::from(packet.is_key());
-        header[25..29].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        self.writer.write_all(&header)?;
-        self.writer.write_all(data)
+        self.write_raw(
+            packet.pts().unwrap_or(0),
+            packet.dts().unwrap_or(0),
+            packet.duration(),
+            packet.is_key(),
+            data,
+        )
     }
 
     fn finish(mut self) -> std::io::Result<SpooledChunk> {
         if let Some(error) = self.error.take() {
             return Err(error);
         }
-        self.writer.flush()?;
+        let storage = match self.storage {
+            SpoolStorage::Memory { packets, payload } => {
+                SpooledChunkStorage::Memory { packets, payload }
+            }
+            SpoolStorage::File { path, mut writer } => {
+                writer.flush()?;
+                SpooledChunkStorage::File(path)
+            }
+        };
         Ok(SpooledChunk {
-            path: self.path,
+            storage,
             first_packet: self.first_packet,
         })
     }
@@ -363,29 +500,51 @@ fn read_spooled_packets(
     chunk: &SpooledChunk,
     mut packet: impl FnMut(ffmpeg::Packet) -> Result<(), TurboError>,
 ) -> Result<(), TurboError> {
-    let file = std::fs::File::open(&chunk.path).map_err(|error| error.to_string())?;
-    let mut reader = BufReader::with_capacity(1 << 20, file);
-    let mut header = [0u8; 29];
-    loop {
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(error) => return Err(error.to_string().into()),
+    match &chunk.storage {
+        SpooledChunkStorage::Memory { packets, payload } => {
+            for meta in packets {
+                let mut spooled =
+                    ffmpeg::Packet::copy(&payload[meta.offset..meta.offset + meta.len]);
+                spooled.set_pts(Some(meta.pts));
+                spooled.set_dts(Some(meta.dts));
+                spooled.set_duration(meta.duration);
+                if meta.is_key {
+                    spooled.set_flags(ffmpeg::packet::Flags::KEY);
+                }
+                packet(spooled)?;
+            }
+            Ok(())
         }
-        let field = |range: Range<usize>| i64::from_le_bytes(header[range].try_into().unwrap());
-        let length = u32::from_le_bytes(header[25..29].try_into().unwrap()) as usize;
-        let mut data = vec![0u8; length];
-        reader
-            .read_exact(&mut data)
-            .map_err(|error| error.to_string())?;
-        let mut spooled = ffmpeg::Packet::copy(&data);
-        spooled.set_pts(Some(field(0..8)));
-        spooled.set_dts(Some(field(8..16)));
-        spooled.set_duration(field(16..24));
-        if header[24] != 0 {
-            spooled.set_flags(ffmpeg::packet::Flags::KEY);
+        SpooledChunkStorage::File(path) => {
+            let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+            let mut reader = BufReader::with_capacity(1 << 20, file);
+            let mut header = [0u8; 29];
+            let mut data = Vec::new();
+            loop {
+                match reader.read_exact(&mut header) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.to_string().into()),
+                }
+                let field =
+                    |range: Range<usize>| i64::from_le_bytes(header[range].try_into().unwrap());
+                let length = u32::from_le_bytes(header[25..29].try_into().unwrap()) as usize;
+                data.resize(length, 0);
+                reader
+                    .read_exact(&mut data)
+                    .map_err(|error| error.to_string())?;
+                let mut spooled = ffmpeg::Packet::copy(&data);
+                spooled.set_pts(Some(field(0..8)));
+                spooled.set_dts(Some(field(8..16)));
+                spooled.set_duration(field(16..24));
+                if header[24] != 0 {
+                    spooled.set_flags(ffmpeg::packet::Flags::KEY);
+                }
+                packet(spooled)?;
+            }
         }
-        packet(spooled)?;
     }
 }
 
@@ -400,7 +559,7 @@ fn encode_chunk<F: FnMut(u32) -> bool>(
         .builder()
         .build_software_detached()
         .map_err(|error| error.to_string())?;
-    let mut spool = Spool::new(settings.video_info.time_base).map_err(|error| error.to_string())?;
+    let mut spool = Spool::new(settings.video_info.time_base);
     let mut frame = ffmpeg::frame::Video::new(
         ffmpeg::format::Pixel::NV12,
         settings.video_info.width,
@@ -951,7 +1110,8 @@ pub(crate) async fn export<F: FnMut(u32) -> bool + Send + 'static>(
             let _ = index;
             None
         };
-        let preroll = preroll_frames(fps, frames.start);
+        let preroll =
+            preroll_frames_for_project(&base.project_config, &base.studio_meta, fps, frames.start);
         let rendered = frames.start - preroll..frames.end;
         let (frame_tx, frame_rx) = mpsc::sync_channel::<ExportFrame>(4);
         let (result_tx, result_rx) = mpsc::sync_channel(1);
@@ -1114,6 +1274,96 @@ mod tests {
         assert_eq!(preroll_frames(15, 1000), 16);
         assert_eq!(preroll_frames(30, 10), 10);
         assert_eq!(preroll_frames(30, 0), 0);
+    }
+
+    #[test]
+    fn preroll_is_skipped_when_camera_background_blur_is_inactive() {
+        let mut project = ProjectConfiguration::default();
+        let with_camera = StudioRecordingMeta::SingleSegment {
+            segment: cap_project::SingleSegment {
+                display: cap_project::VideoMeta {
+                    path: "display.mp4".into(),
+                    fps: 60,
+                    start_time: None,
+                    device_id: None,
+                },
+                camera: Some(cap_project::VideoMeta {
+                    path: "camera.mp4".into(),
+                    fps: 30,
+                    start_time: None,
+                    device_id: None,
+                }),
+                audio: None,
+                cursor: None,
+            },
+        };
+        let without_camera = StudioRecordingMeta::SingleSegment {
+            segment: cap_project::SingleSegment {
+                display: cap_project::VideoMeta {
+                    path: "display.mp4".into(),
+                    fps: 60,
+                    start_time: None,
+                    device_id: None,
+                },
+                camera: None,
+                audio: None,
+                cursor: None,
+            },
+        };
+
+        assert_eq!(
+            preroll_frames_for_project(&project, &with_camera, 60, 1000),
+            0
+        );
+
+        project.camera.background_blur.mode = cap_project::BackgroundBlurMode::Light;
+        assert_eq!(
+            preroll_frames_for_project(&project, &with_camera, 60, 1000),
+            30
+        );
+        assert_eq!(
+            preroll_frames_for_project(&project, &without_camera, 60, 1000),
+            0
+        );
+    }
+
+    #[test]
+    fn spool_round_trips_in_memory_and_spills_to_disk_past_limit() {
+        let samples = [
+            (0i64, -1i64, 1i64, true, vec![0x00, 0x00, 0x00, 0x01, 0x67]),
+            (1, 0, 1, false, vec![1, 2, 3, 4, 5, 6]),
+            (2, 1, 1, false, vec![9, 8, 7]),
+        ];
+
+        for (limit, expect_memory) in [(1024, true), (8, false)] {
+            let mut spool = Spool::with_memory_limit(ffmpeg::Rational::new(1, 30), limit);
+            for (pts, dts, duration, is_key, data) in &samples {
+                spool
+                    .write_raw(*pts, *dts, *duration, *is_key, data)
+                    .unwrap();
+            }
+            let chunk = spool.finish().unwrap();
+            assert_eq!(
+                matches!(chunk.storage, SpooledChunkStorage::Memory { .. }),
+                expect_memory
+            );
+            assert_eq!(chunk.first_packet.as_deref(), Some(samples[0].4.as_slice()));
+
+            let mut read_back = Vec::new();
+            read_spooled_packets(&chunk, |packet| {
+                read_back.push((
+                    packet.pts().unwrap(),
+                    packet.dts().unwrap(),
+                    packet.duration(),
+                    packet.is_key(),
+                    packet.data().unwrap_or_default().to_vec(),
+                ));
+                Ok(())
+            })
+            .map_err(|_| "read failed")
+            .unwrap();
+            assert_eq!(read_back, samples);
+        }
     }
 
     #[test]

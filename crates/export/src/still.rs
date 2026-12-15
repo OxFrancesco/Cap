@@ -52,8 +52,13 @@ impl ExporterBase {
             &self.recordings,
             Some(FrameWindows::new(
                 std::iter::once(
-                    frame_number - crate::mp4::turbo::preroll_frames(fps, frame_number)
-                        ..frame_number + 1,
+                    frame_number
+                        - crate::mp4::turbo::preroll_frames_for_project(
+                            &self.project_config,
+                            &self.studio_meta,
+                            fps,
+                            frame_number,
+                        )..frame_number + 1,
                 )
                 .collect(),
             )),
